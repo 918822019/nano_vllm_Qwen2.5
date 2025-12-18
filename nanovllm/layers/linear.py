@@ -129,6 +129,17 @@ class QKVParallelLinear(ColumnParallelLinear):
 
 
 class RowParallelLinear(LinearBase):
+    """
+    行并行线性层
+
+    沿输入维度切分权重矩阵。每个 GPU 处理 input_size // tp_size 维的输入。
+    需要 all_reduce 合并各 GPU 的部分结果。
+
+    典型用法：接在列并行层后面
+    - 列并行输出切分的结果
+    - 行并行接收切分的输入
+    - 省去中间的 all_gather
+    """
 
     def __init__(
         self,
@@ -136,10 +147,20 @@ class RowParallelLinear(LinearBase):
         output_size: int,
         bias: bool = False,
     ):
+        """
+        初始化行并行线性层
+
+        Args:
+            input_size: 输入维度（会被 tp_size 整除）
+            output_size: 输出维度
+            bias: 是否使用偏置
+        """
         tp_size = dist.get_world_size()
+        # 输入维度除以并行度
         super().__init__(divide(input_size, tp_size), output_size, bias, 1)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        """权重加载器：沿第 1 维（输入维度）切分加载"""
         param_data = param.data
         shard_size = param_data.size(self.tp_dim)
         start_idx = self.tp_rank * shard_size
@@ -147,7 +168,18 @@ class RowParallelLinear(LinearBase):
         param_data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        前向传播
+
+        Args:
+            x: 输入张量，形状 [..., input_size // tp_size]
+
+        Returns:
+            输出张量，形状 [..., output_size]
+        """
+        # 局部矩阵乘法，只有 rank 0 加 bias 避免重复
         y = F.linear(x, self.weight, self.bias if self.tp_rank == 0 else None)
         if self.tp_size > 1:
+            # 跨 GPU 求和，合并各分片的结果
             dist.all_reduce(y)
         return y

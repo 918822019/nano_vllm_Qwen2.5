@@ -183,21 +183,47 @@ class Qwen3Model(nn.Module):
 
 
 class Qwen3ForCausalLM(nn.Module):
+    """
+    Qwen3 因果语言模型
+
+    完整的 Qwen3 模型，包含主干和语言模型头。
+
+    packed_modules_mapping 定义了权重名称的映射关系，
+    用于从 HuggingFace 格式加载权重时正确处理合并的层。
+
+    例如：q_proj, k_proj, v_proj 被合并成 qkv_proj
+
+    Attributes:
+        model: Qwen3 主干模型
+        lm_head: 语言模型头（词表并行）
+        packed_modules_mapping: 权重合并映射
+    """
+
+    # 权重名称映射：HuggingFace 格式 -> NanoVLLM 格式
     packed_modules_mapping = {
-        "q_proj": ("qkv_proj", "q"),
-        "k_proj": ("qkv_proj", "k"),
-        "v_proj": ("qkv_proj", "v"),
-        "gate_proj": ("gate_up_proj", 0),
-        "up_proj": ("gate_up_proj", 1),
+        "q_proj": ("qkv_proj", "q"),  # q_proj -> qkv_proj 的 q 分片
+        "k_proj": ("qkv_proj", "k"),  # k_proj -> qkv_proj 的 k 分片
+        "v_proj": ("qkv_proj", "v"),  # v_proj -> qkv_proj 的 v 分片
+        "gate_proj": ("gate_up_proj", 0),  # gate_proj -> gate_up_proj 的第 0 分片
+        "up_proj": ("gate_up_proj", 1),    # up_proj -> gate_up_proj 的第 1 分片
     }
 
     def __init__(
         self,
         config: Qwen3Config
     ) -> None:
+        """
+        初始化 Qwen3ForCausalLM
+
+        Args:
+            config: Qwen3 模型配置
+        """
         super().__init__()
+        # 主干模型
         self.model = Qwen3Model(config)
+        # 语言模型头
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
+        # 权重绑定：lm_head 共享 embed_tokens 的权重
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
 
@@ -206,10 +232,29 @@ class Qwen3ForCausalLM(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        """
+        模型前向传播（不含 lm_head）
+
+        Args:
+            input_ids: 输入 token ID
+            positions: 位置索引
+
+        Returns:
+            hidden_states: 隐藏状态
+        """
         return self.model(input_ids, positions)
 
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        """
+        计算 logits
+
+        Args:
+            hidden_states: 隐藏状态
+
+        Returns:
+            logits: 词表上的 logits
+        """
         return self.lm_head(hidden_states)

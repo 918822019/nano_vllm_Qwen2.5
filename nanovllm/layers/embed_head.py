@@ -43,6 +43,19 @@ class VocabParallelEmbedding(nn.Module):
 
 
 class ParallelLMHead(VocabParallelEmbedding):
+    """
+    并行的语言模型输出头
+
+    继承自 VocabParallelEmbedding，将隐藏状态映射到词汇表空间的 logits。
+
+    与嵌入层的区别：
+    1. 使用 linear 而不是 embedding（权重转置）
+    2. 只在 prefill 时取每个序列的最后一个 token
+    3. 使用 gather 而不是 all_reduce 收集结果（只在 rank 0 合并）
+
+    Note:
+        不支持 bias，LLM 的 lm_head 通常没有 bias
+    """
 
     def __init__(
         self,
@@ -50,17 +63,40 @@ class ParallelLMHead(VocabParallelEmbedding):
         embedding_dim: int,
         bias: bool = False,
     ):
-        assert not bias
+        """
+        初始化语言模型输出头
+
+        Args:
+            num_embeddings: 词汇表大小
+            embedding_dim: 隐藏层维度
+            bias: 是否使用偏置（不支持，必须为 False）
+        """
+        assert not bias  # 不支持 bias
         super().__init__(num_embeddings, embedding_dim)
 
     def forward(self, x: torch.Tensor):
+        """
+        前向传播：将隐藏状态转换为 logits
+
+        Args:
+            x: 隐藏状态，形状 [total_tokens, hidden_size]
+
+        Returns:
+            logits: 词表上的 logits，形状 [num_seqs, vocab_size]
+                    只在 rank 0 返回完整结果，其他 rank 返回 None
+        """
         context = get_context()
         if context.is_prefill:
+            # Prefill 模式：只取每个序列的最后一个 token
+            # cu_seqlens_q[1:] - 1 得到每个序列最后一个 token 的索引
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
+        # 线性变换：x @ weight.T
         logits = F.linear(x, self.weight)
         if self.tp_size > 1:
+            # 收集所有分片的 logits 到 rank 0
             all_logits = [torch.empty_like(logits) for _ in range(self.tp_size)] if self.tp_rank == 0 else None
             dist.gather(logits, all_logits, 0)
+            # 在 rank 0 上拼接所有分片
             logits = torch.cat(all_logits, -1) if self.tp_rank == 0 else None
         return logits
